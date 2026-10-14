@@ -110,8 +110,9 @@ is the reference for streaming; `store/llama-dashboard/index.html` for load/unlo
 
 | method | path | notes |
 |---|---|---|
-| GET | `/v1/actions` | `[{name, description, confirm}]`; 404 = actions disabled on this machine (hide the section) |
-| POST | `/v1/action/{name}` | token; `{"confirm": true}` when marked; returns `{ok, name, exit_code, stdout, stderr, ms}`. Fixed argv on the bridge; there is no way to pass arguments and your UI must not pretend otherwise |
+| GET | `/v1/actions` | `[{name, description, confirm, argv, timeout_s}]`; 404 = actions disabled on this machine (hide the section). Show `argv` to the user before they confirm — it is the exact command, and they are entitled to see it |
+| POST | `/v1/action/{name}` | token; `{"confirm": true}` when marked; returns `{ok, name, exit_code, stdout, stderr, ms, truncated}`. Fixed argv on the bridge; there is no way to pass arguments and your UI must not pretend otherwise. Show exit code and output afterwards; a non-zero exit is information, not something to hide |
+| | | Convention: `<server>-start`, `<server>-stop`, `<server>-status`, `<server>-journal` (server = an upstream name from the `llama` probe) are service controls for that llama-server; the Llama Dashboard renders them as buttons. Reuse the names rather than inventing new ones |
 | GET | `/v1/apps` | installed apps `[{slug, title, description, icon, kind, url, builtin, installed_at, size}]` |
 | POST · DELETE | `/v1/apps`, `/v1/apps/{slug}` | install (`text/html` body, or JSON link) / uninstall; token; DELETE needs `{"confirm": true}` |
 | GET · POST | `/v1/store`, `/v1/store/{slug}/install` | the catalogue and one-click install; token for POST |

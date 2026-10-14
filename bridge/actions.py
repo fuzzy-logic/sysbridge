@@ -14,6 +14,11 @@ Rules, in order of how much they matter:
   strings; anything else in the file is rejected at load with a clear error.
 * ``confirm: true`` (the default) requires the client to send ``confirm: true``.
 * Every run logs one line to stderr (name, exit code, ms, origin) → journald.
+* ``GET /v1/actions`` lists each action **with its argv**: a page can show the
+  exact command before asking you to confirm it. Nothing in the file is secret.
+* Child environment: PATH, LANG/LC_ALL=C plus HOME, XDG_RUNTIME_DIR and
+  DBUS_SESSION_BUS_ADDRESS passed through, so ``systemctl --user`` can reach your
+  user bus from inside the service.
 
 The file is re-read when its mtime changes, so editing it needs no restart.
 """
@@ -90,8 +95,10 @@ class Actions:
 
     # -- API -----------------------------------------------------------------
     def catalogue(self) -> list[dict]:
+        """Every action with its exact argv, so a UI can show the command before it is run."""
         self._maybe_reload()
-        return [{"name": n, "description": a["description"], "confirm": a["confirm"]} for n, a in sorted(self._actions.items())]
+        return [{"name": n, "description": a["description"], "confirm": a["confirm"], "argv": list(a["argv"]),
+                 "timeout_s": a["timeout_s"]} for n, a in sorted(self._actions.items())]
 
     def load_error(self) -> Optional[str]:
         self._maybe_reload()

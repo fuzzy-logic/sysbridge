@@ -209,7 +209,7 @@ with every probe's `data` shape is in
 | GET | `/probe/{name}` | one envelope |
 | GET | `/all?names=gpu,ram` | `{ok, ts, results:{name: envelope}}` — never fails as a whole |
 | GET | `/stream?names=…&interval_ms=1000` | SSE `event: probes`, same body; ≤ 4 clients |
-| GET | `/actions` | `[{name, description, confirm}]`; 404 while no allowlist file exists |
+| GET | `/actions` | `[{name, description, confirm, argv, timeout_s}]` — the exact command of each, so a page can show it before you confirm; 404 while no allowlist file exists |
 | POST | `/action/{name}` | runs the fixed argv; `X-Bridge-Token` required; `{"confirm": true}` when marked |
 | GET | `/apps` | installed apps' manifests, built-ins first |
 | POST | `/apps` | install: body `text/html` = the page (≤ 4 MiB, optional `X-Filename`), or `application/json` `{"kind":"link","url",…}`; token required |
@@ -250,11 +250,23 @@ python -m bridge --token          # only needed with --no-token-inject; apps nor
 
 Each action is a **fixed argv**. The request body may say `{"confirm": true}`
 and nothing else is read — no arguments, no substitution, in v1 or later. The
-file is re-read when it changes. The shipped examples are all `confirm: true`
-and none of them unloads, removes or replaces a router model: many clients name
-router models by id, and taking one away breaks all of them silently.
-Load/unload stay user-initiated clicks in the dashboard, behind a dialog that
-says what will be evicted.
+file is re-read when it changes. `GET /v1/actions` returns each action **with
+its argv**, so an app can show you the exact command line before you confirm
+it; nothing in the file is treated as secret. Children run with a stripped
+environment plus `HOME`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, which
+is what `systemctl --user` needs to reach your session.
+
+**Start/Stop buttons by naming convention.** The shipped example defines
+`router-start`, `router-stop`, `router-status` and `router-journal`. The Llama
+Dashboard looks for `<server>-start|stop|status|journal` for every upstream
+named in `SYSBRIDGE_LLAMA_SERVERS` and, when they exist, puts Start / Stop /
+Status / Journal buttons on that server's card. The confirm dialog shows the
+command that will run, and the card keeps the last command's exit code and
+output. Stopping the router takes every model off its port until Start; the
+dialog says so. None of the examples removes or replaces a router model: many
+clients name router models by id, and taking one away breaks all of them
+silently. Load/unload stay user-initiated clicks in the dashboard, behind a
+dialog that says what will be evicted.
 
 ## Security model
 

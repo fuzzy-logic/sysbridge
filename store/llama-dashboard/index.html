@@ -15,6 +15,12 @@
   Load/Unload go through POST /v1/llama/<server>/load|unload with the shared
   bridge token, behind a dialog that states what gets evicted.
 
+  Start/Stop/Status/Journal on a server card come from the bridge's action
+  allowlist (GET /v1/actions) by naming convention: <server>-start, -stop,
+  -status, -journal. The dialog shows the exact command line that will run, and
+  the card keeps the last command's exit code and output. No actions file on the
+  bridge = no buttons; the page never invents commands of its own.
+
   Footguns this page is built around (verified against a llama.cpp router build, 2026-09-22):
     * /props?model=<unloaded> LOADS that model — the bridge sends autoload=false
       on every router GET, so no page can trigger it by accident.
@@ -95,6 +101,12 @@
   dialog input { width: 100%; font: inherit; padding: .3rem .5rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--bg); color: var(--fg); }
   dialog .actions { display: flex; gap: .5rem; justify-content: flex-end; margin-top: 1rem; }
   .consequence { background: var(--bg); border-left: 3px solid var(--warn); padding: .5rem .8rem; border-radius: .3rem; margin: .5rem 0; font-size: .9rem; }
+  .card .ctl { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .55rem; }
+  .cmdline { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .8rem; background: var(--bg); border: 1px solid var(--line); border-radius: .4rem; padding: .45rem .6rem; margin: .4rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cmdline::before { content: "$ "; color: var(--muted); }
+  .lastcmd { margin-top: .5rem; }
+  .lastcmd .meta { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; font-size: .8rem; color: var(--muted); margin: .3rem 0; }
+  .lastcmd pre:empty { display: none; }
   [hidden] { display: none !important; }
 </style>
 
@@ -203,9 +215,11 @@ const errText = e => e?.name === 'AbortError' ? 'timeout' : (e?.message || Strin
 // One request per tick: /v1/all with every probe this page draws. The bridge caches each probe at
 // its own TTL, so asking every second costs a few sysfs reads plus whatever is actually stale.
 const PROBES = 'llama,llama_slots,gpu,ram,cpu,disk,battery,rocm_pids,router_models';
-const state = { all: null, err: '', busy: false, ts: 0 };
+const state = { all: null, err: '', busy: false, ts: 0, actions: null, cmdBusy: '', lastCmd: {} };
 const openDetails = new Set();
+const openCmd = new Set();        // which servers' "last command" panels are expanded
 let paused = false;
+let tick = 0;
 
 const R = () => state.all?.results || {};
 const P = name => { const e = R()[name]; return e && e.data ? e.data : null; };   // data, even when stale
@@ -220,17 +234,40 @@ async function poll() {
   if (!b) { state.all = null; state.err = 'no bridge URL set'; renderAll(); return; }
   try { state.all = await getJSON(`${b}/v1/all?names=${PROBES}`, { timeout: 3500 }); state.err = ''; state.ts = Date.now(); }
   catch (e) { state.err = `bridge not answering at ${b}: ${errText(e)}`; }
+  // The allowlist changes rarely (the bridge re-reads its file on edit): refresh every 10 s, or at once when unknown.
+  if (state.actions === null || tick++ % 10 === 0) await loadActions(b);
   renderAll();
 }
+async function loadActions(b) {
+  try {
+    const list = await getJSON(`${b}/v1/actions`, { timeout: 3000 });
+    state.actions = Object.fromEntries((Array.isArray(list) ? list : []).map(a => [a.name, a]));
+  } catch (e) {
+    state.actions = {};   // 404 = no actions file on the bridge; any other failure also means no buttons this round
+  }
+}
+// Service controls are actions named by convention: <server>-start, -stop, -status, -journal.
+const SERVICE_KINDS = ['start', 'stop', 'status', 'journal'];
+const serviceAction = (server, kind) => (state.actions || {})[`${server}-${kind}`] || null;
+// Render an argv the way you would type it, so what the dialog shows is what runs.
+const shq = a => /^[A-Za-z0-9_@%+=:,.\/-]+$/.test(a) ? a : "'" + String(a).replace(/'/g, "'\\''") + "'";
+const cmdline = argv => (argv || []).map(shq).join(' ');
 function renderAll() { renderServers(); renderModels(); renderActivity(); renderSystem(); stamp(); }
 const badge = env => env?.stale ? ' <span class="pill stale" title="cached value; the bridge could not refresh it">stale</span>' : '';
 
 // ---------------------------------------------------------------- servers panel
+let serversSig = '';
 function renderServers() {
   const env = R().llama;
   $('serversErr').textContent = state.err || (env && !env.ok && !env.data ? `llama probe: ${env.error?.message}` : '');
   const list = servers();
-  if (!list.length) { $('servers').innerHTML = state.all ? '<div class="muted">the bridge has no llama servers configured (SYSBRIDGE_LLAMA_SERVERS)</div>' : ''; return; }
+  if (!list.length) { $('servers').innerHTML = state.all ? '<div class="muted">the bridge has no llama servers configured (SYSBRIDGE_LLAMA_SERVERS)</div>' : ''; serversSig = ''; return; }
+  // Redraw only when something visible changed, so the expanded "last command" panel and button focus survive the 1 s poll.
+  const sig = JSON.stringify([state.cmdBusy, Object.keys(state.actions || {}), env?.stale,
+    list.map(sv => [sv.name, sv.ok, sv.mode, sv.props?.build_info, sv.props?.total_slots, sv.props?.is_sleeping, sv.error,
+      sv.models.map(m => [m.id, m.status?.value, m.meta?.n_ctx, m.meta?.size]), state.lastCmd[sv.name]?.ts])]);
+  if (sig === serversSig) return;
+  serversSig = sig;
   $('servers').innerHTML = list.map(sv => {
     const p = sv.props || {};
     const pill = sv.ok ? '<span class="pill ok">healthy</span>' : '<span class="pill bad">down</span>';
@@ -249,8 +286,72 @@ function renderServers() {
     }
     if (p.is_sleeping) rows.push(['state', '<span class="pill sleeping">sleeping</span>']);
     if (sv.error) rows.push(['error', `<span class="err">${esc(sv.error)}</span>`]);
-    return `<div class="card"><div class="name">${esc(sv.name)} ${pill}${badge(env)}</div><dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`;
+    return `<div class="card"><div class="name">${esc(sv.name)} ${pill}${badge(env)}</div><dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>${serviceControls(sv)}${lastCommand(sv.name)}</div>`;
   }).join('');
+}
+function serviceControls(sv) {
+  const have = Object.fromEntries(SERVICE_KINDS.map(k => [k, serviceAction(sv.name, k)]));
+  if (!Object.values(have).some(Boolean)) return '';
+  const busy = state.cmdBusy;
+  const btn = (kind, label, cls) => have[kind]
+    ? `<button data-svc="${esc(sv.name)}" data-kind="${kind}" class="${cls}" title="${esc(have[kind].description || '')}\n$ ${esc(cmdline(have[kind].argv))}" ${busy ? 'disabled' : ''}>${busy === `${sv.name}-${kind}` ? '…' : label}</button>`
+    : '';
+  // Offer the control that changes state: Stop while it answers, Start while it does not. Both exist, so a stale
+  // health reading just means the dialog's command is still the one you asked for.
+  return `<div class="ctl">${sv.ok ? btn('stop', 'Stop', 'danger') : btn('start', 'Start', 'primary')}${btn('status', 'Status', '')}${btn('journal', 'Journal', '')}</div>`;
+}
+function lastCommand(server) {
+  const c = state.lastCmd[server]; if (!c) return '';
+  const open = openCmd.has(server) ? ' open' : '';
+  const code = c.exit_code == null ? '<span class="pill bad">not run</span>' : c.exit_code === 0 ? '<span class="pill ok">exit 0</span>' : `<span class="pill ${c.kind === 'status' ? 'warn' : 'bad'}">exit ${c.exit_code}</span>`;
+  return `<details class="lastcmd" data-server="${esc(server)}"${open}><summary>last command · ${esc(c.name)} · ${new Date(c.ts).toLocaleTimeString()}</summary>` +
+    `<div class="cmdline">${esc(cmdline(c.argv))}</div>` +
+    `<div class="meta">${code}<span>${c.ms != null ? c.ms + ' ms' : ''}</span>${c.truncated ? '<span class="pill warn">output truncated</span>' : ''}</div>` +
+    (c.error ? `<div class="err">${esc(c.error)}</div>` : '') +
+    (c.stdout ? `<pre>${esc(c.stdout)}</pre>` : '') + (c.stderr ? `<pre>${esc(c.stderr)}</pre>` : '') + `</details>`;
+}
+$('servers').addEventListener('toggle', e => { const d = e.target; if (d.tagName === 'DETAILS' && d.dataset.server) { d.open ? openCmd.add(d.dataset.server) : openCmd.delete(d.dataset.server); } }, true);
+$('servers').addEventListener('click', e => { const b = e.target.closest('button[data-svc]'); if (b) serviceCommand(b.dataset.svc, b.dataset.kind); });
+
+// ---------------------------------------------------------------- service controls (allowlisted actions, token-gated)
+async function serviceCommand(server, kind) {
+  const spec = serviceAction(server, kind); if (!spec || state.cmdBusy) return;
+  const sv = servers().find(x => x.name === server) || {};
+  const loaded = (sv.models || []).filter(m => m.status?.value === 'loaded').map(m => m.id);
+  if (spec.confirm) {
+    const what = kind === 'stop'
+      ? `Stopping <b>${esc(server)}</b> takes every model off <code>${esc(sv.url || '')}</code> until you start it again. ` +
+        (loaded.length ? `<b>${esc(loaded.join(', '))}</b> will be unloaded from GPU memory. ` : '') +
+        `Every client that talks to this server fails in the meantime. The presets are untouched; nothing is removed.`
+      : kind === 'start'
+        ? `Starting <b>${esc(server)}</b> brings the service back on <code>${esc(sv.url || '')}</code>. A router holds no model until a request names one; a single-model server loads its model at once.`
+        : `Runs <b>${esc(spec.name)}</b> on the bridge host.`;
+    const body = `<div class="consequence">${what}</div>` +
+      `<div class="muted" style="font-size:.85rem">This exact command runs on this machine, as you, through sysbridge's allowlist. Nothing from this page is added to it.</div>` +
+      `<div class="cmdline">${esc(cmdline(spec.argv))}</div>` +
+      (tokenNow() ? '' : `<div class="err">No bridge token in this page's storage (the bridge runs with --no-token-inject?). Paste it in Settings.</div>`);
+    const ok = await askConfirm({ title: `${kind[0].toUpperCase() + kind.slice(1)} ${server}?`, body, yes: kind[0].toUpperCase() + kind.slice(1), danger: kind === 'stop' });
+    if (!ok) return;
+  }
+  state.cmdBusy = `${server}-${kind}`; serversSig = ''; renderServers();
+  const rec = { name: spec.name, kind, argv: spec.argv, ts: Date.now(), exit_code: null, ms: null, stdout: '', stderr: '', error: '', truncated: false };
+  try {
+    const r = await getJSON(`${trim(S.bridge)}/v1/action/${encodeURIComponent(spec.name)}`, {
+      method: 'POST', timeout: Math.max(10000, (spec.timeout_s || 30) * 1000 + 2000),
+      headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': tokenNow() },
+      body: JSON.stringify({ confirm: true }),
+    });
+    Object.assign(rec, { exit_code: r.exit_code, ms: r.ms, stdout: r.stdout || '', stderr: r.stderr || '', truncated: !!r.truncated });
+    if (r.exit_code !== 0 && !r.stderr && !r.stdout) rec.error = 'the command produced no output';
+  } catch (e) {
+    rec.error = e.status === 401 ? 'wrong or missing token (Settings)' : errText(e);
+  } finally {
+    state.lastCmd[server] = rec; openCmd.add(server);
+    state.cmdBusy = ''; serversSig = '';
+    await poll();
+    // start/stop show up in the health probe a moment later (its cache is 2 s): poll again so the card flips.
+    if (kind === 'start' || kind === 'stop') setTimeout(poll, 2500);
+  }
 }
 
 // ---------------------------------------------------------------- models panel
@@ -294,7 +395,20 @@ function renderModels() {
 $('models').addEventListener('toggle', e => { const d = e.target; if (d.tagName === 'DETAILS') { d.open ? openDetails.add(d.dataset.id) : openDetails.delete(d.dataset.id); } }, true);
 $('models').addEventListener('click', e => { const b = e.target.closest('button[data-act]'); if (b) confirmAction(b.dataset.act, b.dataset.id); });
 
-// ---------------------------------------------------------------- controls (through the bridge, token-gated)
+// ---------------------------------------------------------------- confirm dialog
+function askConfirm({ title, body, yes, danger }) {
+  $('confirmTitle').textContent = title; $('confirmBody').innerHTML = body;
+  $('confirmYes').textContent = yes; $('confirmYes').className = danger ? 'danger' : 'primary';
+  const dlg = $('confirmDlg');
+  return new Promise(res => {
+    const ok = () => { cleanup(); res(true); }, no = () => { cleanup(); res(false); };
+    const cleanup = () => { $('confirmYes').removeEventListener('click', ok); $('confirmNo').removeEventListener('click', no); dlg.removeEventListener('close', no); dlg.close(); };
+    $('confirmYes').addEventListener('click', ok); $('confirmNo').addEventListener('click', no); dlg.addEventListener('close', no);
+    dlg.showModal();
+  });
+}
+
+// ---------------------------------------------------------------- model controls (through the bridge, token-gated)
 async function confirmAction(act, id) {
   const rt = router(); const m = routerModels().find(x => x.id === id); if (!rt || !m) return;
   const loaded = routerModels().filter(x => x.status?.value === 'loaded' && x.id !== id);
@@ -317,15 +431,7 @@ async function confirmAction(act, id) {
       `Any client that names it will trigger a cold reload on its next request (30–120 s). The preset stays in the router; nothing is removed.</div>`;
   }
   if (!tokenNow()) body += `<div class="err">No bridge token in this page's storage (the bridge runs with --no-token-inject?). Paste it in Settings.</div>`;
-  $('confirmTitle').textContent = title; $('confirmBody').innerHTML = body;
-  $('confirmYes').textContent = act === 'load' ? 'Load' : 'Unload';
-  const dlg = $('confirmDlg');
-  const ok = await new Promise(res => {
-    const yes = () => { cleanup(); res(true); }, no = () => { cleanup(); res(false); };
-    const cleanup = () => { $('confirmYes').removeEventListener('click', yes); $('confirmNo').removeEventListener('click', no); dlg.removeEventListener('close', no); dlg.close(); };
-    $('confirmYes').addEventListener('click', yes); $('confirmNo').addEventListener('click', no); dlg.addEventListener('close', no);
-    dlg.showModal();
-  });
+  const ok = await askConfirm({ title, body, yes: act === 'load' ? 'Load' : 'Unload', danger: true });
   if (!ok) return;
   state.busy = true; state.actErr = ''; renderModels();
   try {
@@ -440,7 +546,7 @@ $('settingsBtn').addEventListener('click', () => {
 $('settingsReset').addEventListener('click', () => { for (const k of Object.keys(DEFAULTS)) form.elements[k].value = DEFAULTS[k]; });
 form.addEventListener('submit', () => {
   const s = {}; for (const k of Object.keys(DEFAULTS)) s[k] = form.elements[k].value.trim();
-  saveSettings(s); state.all = null; modelsSig = ''; start();
+  saveSettings(s); state.all = null; state.actions = null; modelsSig = ''; serversSig = ''; start();
 });
 
 start();

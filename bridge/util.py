@@ -15,7 +15,19 @@ from typing import Iterable, Optional
 # subprocess environment: PATH only (plus LANG=C so parsers see stable output).
 # rocm-smi lives in /opt/rocm/bin, which is not on a service's PATH.
 _PATH = "/usr/local/bin:/usr/bin:/bin:/opt/rocm/bin"
-_ENV = {"PATH": _PATH, "LANG": "C", "LC_ALL": "C"}
+# Pass-through variables a child needs to find *this user's* session: ``systemctl --user`` and
+# ``journalctl --user`` locate the user bus via XDG_RUNTIME_DIR (or DBUS_SESSION_BUS_ADDRESS),
+# and tools expand ``~`` from HOME. Everything else stays stripped.
+_PASS_THROUGH = ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+
+
+def run_env() -> dict:
+    env = {"PATH": _PATH, "LANG": "C", "LC_ALL": "C"}
+    for k in _PASS_THROUGH:
+        v = os.environ.get(k)
+        if v:
+            env[k] = v
+    return env
 
 OUTPUT_CAP = 256 * 1024  # bytes of stdout/stderr kept from any subprocess
 
@@ -36,7 +48,7 @@ def run(argv: list[str], timeout: float = 3.0, cap: int = OUTPUT_CAP) -> dict:
     t0 = time.monotonic()
     try:
         p = subprocess.run(
-            list(argv), capture_output=True, timeout=timeout, env=_ENV,
+            list(argv), capture_output=True, timeout=timeout, env=run_env(),
             stdin=subprocess.DEVNULL, check=False,
         )
     except FileNotFoundError:

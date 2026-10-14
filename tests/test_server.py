@@ -63,6 +63,7 @@ class ServerFixture:
 ACTIONS = {"actions": {
     "echo_hi": {"argv": ["echo", "hi"], "description": "say hi", "confirm": True},
     "echo_free": {"argv": ["echo", "free"], "confirm": False},
+    "env_probe": {"argv": ["sh", "-c", "echo \"$XDG_RUNTIME_DIR|$HOME|${SECRET_LEAK:-unset}\""], "confirm": False},
 }}
 
 
@@ -166,7 +167,7 @@ class ActionTests(unittest.TestCase):
     def test_catalogue(self):
         st, _, b = self.fx.request("GET", "/v1/actions", {"Origin": "null"})
         self.assertEqual(st, 200)
-        self.assertEqual([a["name"] for a in b], ["echo_free", "echo_hi"])
+        self.assertEqual([a["name"] for a in b], ["echo_free", "echo_hi", "env_probe"])
         self.assertTrue(b[1]["confirm"])
         st, _, b = self.fx.request("GET", "/v1/health")
         self.assertTrue(b["actions_enabled"])
@@ -208,6 +209,35 @@ class ActionTests(unittest.TestCase):
                                    b'{"confirm":true,"argv":["rm","-rf","/"],"args":["pwned"]}')
         self.assertEqual(st, 200)
         self.assertEqual(b["stdout"], "hi\n")
+
+    def test_catalogue_shows_argv_so_a_ui_can_display_the_command(self):
+        st, _, b = self.fx.request("GET", "/v1/actions", {"Origin": "null"})
+        self.assertEqual(st, 200)
+        by_name = {a["name"]: a for a in b}
+        self.assertEqual(by_name["echo_hi"]["argv"], ["echo", "hi"])
+        self.assertEqual(by_name["echo_hi"]["timeout_s"], 30.0)
+        self.assertNotIn("argv", {})  # shape: every entry carries name, description, confirm, argv, timeout_s
+        self.assertEqual(set(by_name["echo_free"]), {"name", "description", "confirm", "argv", "timeout_s"})
+
+    def test_actions_see_the_user_session_but_nothing_else(self):
+        # systemctl --user needs XDG_RUNTIME_DIR to find the user bus; unrelated variables must not leak.
+        saved = {k: os.environ.get(k) for k in ("XDG_RUNTIME_DIR", "HOME", "SECRET_LEAK")}
+        os.environ["XDG_RUNTIME_DIR"] = "/run/user/424242"
+        os.environ["SECRET_LEAK"] = "nope"
+        try:
+            st, _, b = self.fx.request("POST", "/v1/action/env_probe", {"X-Bridge-Token": self.tok})
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(st, 200)
+        self.assertTrue(b["ok"], b)
+        rt, home, leak = b["stdout"].strip().split("|")
+        self.assertEqual(rt, "/run/user/424242")
+        self.assertEqual(home, os.path.expanduser("~"))
+        self.assertEqual(leak, "unset")
 
     def test_unknown_action_404(self):
         st, _, b = self.fx.request("POST", "/v1/action/nope", {"X-Bridge-Token": self.tok}, b'{"confirm":true}')
