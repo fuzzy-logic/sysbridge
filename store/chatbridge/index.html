@@ -3,8 +3,10 @@
   A sysbridge store app: one file, talks only to its own origin.
     GET  /v1/all?names=llama                 which servers/models are loaded (the model list)
     POST /v1/llama/<server>/chat             streams /v1/chat/completions through the bridge;
-                                             only LOADED models are accepted, so chatting can never
-                                             load or evict a model. No token needed.
+                                             only LOADED or SLEEPING (router-idled) models are
+                                             accepted; waking a sleeping model restores that same
+                                             model, so chatting never loads a new model or evicts
+                                             another. No token needed.
   Conversations live in this origin's localStorage (chatbridge.convs).
 -->
 <meta charset="utf-8">
@@ -94,7 +96,7 @@ function md(t) {
 }
 function renderMsgs(streaming) {
   const c = conv(); const box = $('msgs');
-  if (!c) { box.innerHTML = `<div class="empty">Pick a loaded model and start a conversation.<br><span class="muted">Only models already loaded on a server are offered — chatting never loads or evicts anything. Load models from the Llama Dashboard.</span></div>`; return; }
+  if (!c) { box.innerHTML = `<div class="empty">Pick a loaded model and start a conversation.<br><span class="muted">Models that are loaded, or loaded but asleep after idling, are offered. A sleeping model wakes on your first message, which takes a little while. Chatting never loads a new model or evicts one: load models from the Llama Dashboard.</span></div>`; return; }
   const items = [];
   if (c.system) items.push(`<div class="msg system">system: ${esc(c.system)}</div>`);
   c.msgs.forEach((m, i) => {
@@ -106,7 +108,7 @@ function renderMsgs(streaming) {
   box.scrollTop = box.scrollHeight;
 }
 
-// -------- models: everything loaded on every server the bridge watches
+// -------- models: everything loaded (or sleeping) on every server the bridge watches
 async function loadModels() {
   try {
     const j = await (await fetch(location.origin + '/v1/all?names=llama', { cache: 'no-store' })).json();
@@ -115,8 +117,9 @@ async function loadModels() {
     for (const [name, sv] of Object.entries(servers)) {
       if (!sv.ok) continue;
       for (const m of sv.models || []) {
-        if (sv.mode === 'router' && m.status?.value !== 'loaded') continue;
-        models.push({ server: name, id: m.id, label: `${m.id} · ${name}`, ctx: m.meta?.n_ctx });
+        const st = m.status?.value;
+        if (sv.mode === 'router' && st !== 'loaded' && st !== 'sleeping') continue;
+        models.push({ server: name, id: m.id, label: `${m.id} · ${name}${st === 'sleeping' ? ' · sleeping, wakes on send' : ''}`, ctx: m.meta?.n_ctx });
       }
     }
     const prev = $('model').value;

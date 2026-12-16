@@ -10,6 +10,7 @@ from bridge import llama
 ROUTER_MODELS = {"data": [
     {"id": "big", "status": {"value": "loaded", "args": [], "preset": "[big]\nmodel = /m/big.gguf\n"}, "meta": {"size": 10, "n_params": 5, "n_ctx": 8}},
     {"id": "small", "status": {"value": "unloaded", "args": [], "preset": "[small]\nmodel = /m/small.gguf\n"}},
+    {"id": "nap", "status": {"value": "sleeping", "args": [], "preset": "[nap]\nmodel = /m/nap.gguf\n"}},
 ]}
 SINGLE_MODELS = {"models": [{"name": "solo"}], "data": [{"id": "solo", "meta": {"size": 1}}]}
 
@@ -104,7 +105,7 @@ class LlamaTests(unittest.TestCase):
         sv = llama.fetch_server("router", self.url)
         self.assertTrue(sv["ok"])
         self.assertEqual(sv["mode"], "router")
-        self.assertEqual([m["id"] for m in sv["models"]], ["big", "small"])
+        self.assertEqual([m["id"] for m in sv["models"]], ["big", "small", "nap"])
         self.assertEqual(sv["props"]["model_alias"], "big")
         self.assertNotIn("chat_template", sv["props"])
         for method, path, q in Fake.seen:
@@ -186,6 +187,14 @@ class ChatTests(LlamaTests):
         with self.assertRaises(llama.LlamaError) as cm:
             llama.chat_open("dead", llama.chat_payload({"model": "big", "messages": [{"role": "user", "content": "hi"}]}))
         self.assertEqual(cm.exception.status, 502)
+
+    def test_chat_accepts_sleeping_model(self):
+        # a router-idled model wakes on request; that is not a new load or an eviction
+        status, ctype, resp = llama.chat_open("router", llama.chat_payload({"model": "nap", "messages": [{"role": "user", "content": "hi"}]}))
+        resp.close()
+        self.assertEqual(status, 200)
+        sent = [s for s in Fake.seen if s[0] == "POST"][-1][2]
+        self.assertEqual(sent["model"], "nap")
 
 
 if __name__ == "__main__":

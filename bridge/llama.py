@@ -132,6 +132,11 @@ def fetch_server(name: str, url: str) -> dict:
     return out
 
 
+# Router states a chat may use: "sleeping" is a loaded model the router idled
+# (--sleep-idle-seconds); the first request wakes it without touching others.
+CHATTABLE = ("loaded", "sleeping")
+
+
 def loaded_ids(server: dict) -> list[str]:
     if server.get("mode") == "router":
         return [m["id"] for m in server.get("models", []) if (m.get("status") or {}).get("value") == "loaded" and m.get("id")]
@@ -234,8 +239,10 @@ def chat_payload(body: dict) -> dict:
 def chat_open(server: str, payload: dict, timeout: float = 600.0):
     """POST /v1/chat/completions upstream; returns (status, content_type, response-like object to stream from).
 
-    Only a model the server currently has LOADED is accepted, so a chat can
-    never trigger a load or an eviction. The caller streams ``resp`` and closes it.
+    Only a model the server currently has LOADED, or has put to SLEEP after
+    idling (``--sleep-idle-seconds``), is accepted. Waking a sleeping model
+    restores that same model, so a chat still never loads a new model or
+    evicts another one; an UNLOADED model is refused. The caller streams ``resp`` and closes it.
     """
     if server not in SERVERS:
         raise LlamaError(f"no llama server named {server!r}", 404)
@@ -246,8 +253,8 @@ def chat_open(server: str, payload: dict, timeout: float = 600.0):
         raise LlamaError(f"{server} unreachable: {_err(e)}", 502)
     data = [x for x in (m.get("data") or []) if isinstance(x, dict)] if isinstance(m, dict) else []
     if infer_mode(m) == "router":
-        loaded = {x.get("id") for x in data if (x.get("status") or {}).get("value") == "loaded"}
-        if payload["model"] not in loaded:
+        chattable = {x.get("id") for x in data if (x.get("status") or {}).get("value") in CHATTABLE}
+        if payload["model"] not in chattable:
             raise LlamaError(f"{payload['model']!r} is not loaded on {server}; load it from the dashboard first (chat never loads models)", 409)
     else:
         ids = {x.get("id") for x in data} | {(x.get("aliases") or [None])[0] for x in data}
