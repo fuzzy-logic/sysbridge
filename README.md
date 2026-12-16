@@ -229,7 +229,7 @@ Envelope: `{ok, name, ts, ttl_ms, stale, data, error}`. `stale: true` means
 the value is the last good one and the refresh failed — clients keep it and
 badge it.
 
-Probes: `gpu` `cpu` `ram` `disk` `battery` `npu` `rocm_pids` `kfd_holders`
+Probes: `gpu` `cpu` `ram` `disk` `battery` `npu` `rocm_pids` `kfd_holders` `gpu_holders`
 `processes` `ports` `router_models` `llama` `llama_slots` `top`. The last three watch
 the llama-servers named in `SYSBRIDGE_LLAMA_SERVERS` (default
 `router=http://127.0.0.1:8080`; add more as `name=url`); every router

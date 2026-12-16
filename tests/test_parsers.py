@@ -91,6 +91,18 @@ class SmallParsers(unittest.TestCase):
         st = parsers.parse_stat_cpu("cpu  10 0 5 100 3 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n")
         self.assertEqual(st, {"idle": 103, "total": 118})
 
+    def test_aggregate_drm_clients(self):
+        vk = ("drm-driver:\tamdgpu\ndrm-client-id:\t276\ndrm-total-vram:\t38459680 KiB\n"
+              "drm-memory-vram:\t15156540 KiB\ndrm-memory-gtt: \t24521528 KiB\ndrm-memory-cpu: \t0 KiB\n")
+        other = "drm-driver:\tamdgpu\ndrm-client-id:\t300\ndrm-memory-vram:\t1024 KiB\ndrm-memory-gtt: \t2048 KiB\n"
+        # the same client seen through two fds counts once; a second client adds
+        d = parsers.aggregate_drm_clients([vk, vk, other, "pos:\t0\nflags:\t02\n"])
+        self.assertEqual(d["clients"], 2)
+        self.assertEqual(d["gtt_bytes"], (24521528 + 2048) * 1024)
+        self.assertEqual(d["vram_bytes"], (15156540 + 1024) * 1024)
+        self.assertEqual(d["total_bytes"], d["gtt_bytes"] + d["vram_bytes"])
+        self.assertEqual(parsers.aggregate_drm_clients([])["total_bytes"], 0)
+
     def test_fdinfo(self):
         d = parsers.parse_fdinfo_drm("drm-driver:\tamdgpu\ndrm-memory-vram:\t71296 KiB\ndrm-memory-gtt: \t26366340 KiB\n")
         self.assertEqual(d["drm-memory-gtt"], 26366340)

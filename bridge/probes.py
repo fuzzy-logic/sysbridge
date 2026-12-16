@@ -227,6 +227,41 @@ def kfd_holders() -> dict:
 
 
 # ------------------------------------------------------------------ processes
+# ------------------------------------------------------------------ gpu_holders
+@probe("gpu_holders", ttl_ms=5000, description="processes holding GPU memory through DRM (Vulkan/OpenGL), from fdinfo drm-memory; accurate for Vulkan llama-server, not for ROCm (see rocm_pids)")
+def gpu_holders() -> dict:
+    """Every process with a DRM fd, with the memory its DRM clients hold.
+
+    Added when the llama-server router moved from ROCm to Vulkan: a Vulkan
+    process never opens /dev/kfd, so rocm_pids and kfd_holders both report
+    nothing while tens of GiB are resident. Only processes of the bridge's own
+    user are readable; others are skipped silently.
+    """
+    procs = []
+    for pdir in glob.glob("/proc/[0-9]*"):
+        try:
+            fds = os.listdir(os.path.join(pdir, "fdinfo"))
+        except OSError:
+            continue
+        texts = []
+        for fd in fds:
+            txt = read_text(os.path.join(pdir, "fdinfo", fd))
+            if txt and "drm-driver:" in txt:
+                texts.append(txt)
+        if not texts:
+            continue
+        agg = parsers.aggregate_drm_clients(texts)
+        if agg["total_bytes"] < GPU_HOLDER_MIN_BYTES:
+            continue
+        procs.append({"pid": int(os.path.basename(pdir)), "comm": read_text(os.path.join(pdir, "comm")), **agg})
+    procs.sort(key=lambda p: -p["total_bytes"])
+    return {"processes": procs[:30], "min_bytes": GPU_HOLDER_MIN_BYTES,
+            "note": "fdinfo drm-memory-*: accurate for Vulkan/OpenGL clients; ROCm/HIP allocations are not counted here"}
+
+
+GPU_HOLDER_MIN_BYTES = 16 * 1024 * 1024
+
+
 @probe("processes", ttl_ms=3000, description="top 50 processes by CPU (ps -eo pid,comm,pcpu,rss)")
 def processes() -> dict:
     r = run(["ps", "-eo", "pid,comm,pcpu,rss", "--sort=-pcpu"], timeout=3)

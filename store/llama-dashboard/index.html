@@ -10,7 +10,7 @@
 
     llama          health, mode, props, models per server      (2 s)
     llama_slots    /slots per loaded model — who is generating (1 s)
-    gpu ram cpu disk battery rocm_pids router_models            (system panel)
+    gpu ram cpu disk battery rocm_pids gpu_holders router_models (system panel)
 
   Load/Unload go through POST /v1/llama/<server>/load|unload with the shared
   bridge token, behind a dialog that states what gets evicted.
@@ -35,7 +35,7 @@
 <title>Llama Dashboard</title>
 <meta name="description" content="What the llama-server router is doing right now: resident model, who is generating, GPU memory per process. Talks only to the bridge.">
 <meta name="app-icon" content="🦙">
-<meta name="app-version" content="1.0">
+<meta name="app-version" content="1.1">
 <meta name="app-author" content="sysbridge">
 <style>
   :root {
@@ -214,7 +214,7 @@ const errText = e => e?.name === 'AbortError' ? 'timeout' : (e?.message || Strin
 // ---------------------------------------------------------------- state
 // One request per tick: /v1/all with every probe this page draws. The bridge caches each probe at
 // its own TTL, so asking every second costs a few sysfs reads plus whatever is actually stale.
-const PROBES = 'llama,llama_slots,gpu,ram,cpu,disk,battery,rocm_pids,router_models';
+const PROBES = 'llama,llama_slots,gpu,ram,cpu,disk,battery,rocm_pids,gpu_holders,router_models';
 const state = { all: null, err: '', busy: false, ts: 0, actions: null, cmdBusy: '', lastCmd: {} };
 const openDetails = new Set();
 const openCmd = new Set();        // which servers' "last command" panels are expanded
@@ -488,9 +488,11 @@ function renderSystem() {
   sec.hidden = false;
   const Rr = R();
   $('bridgeStamp').textContent = '· ' + new Date((state.all.ts || 0) * 1000).toLocaleTimeString();
-  $('systemErr').textContent = ['gpu', 'ram', 'cpu', 'disk', 'battery', 'rocm_pids'].filter(n => Rr[n] && !Rr[n].ok && !Rr[n].data).map(n => `${n}: ${Rr[n].error?.message}`).join('\n');
+  $('systemErr').textContent = ['gpu', 'ram', 'cpu', 'disk', 'battery', 'rocm_pids', 'gpu_holders'].filter(n => Rr[n] && !Rr[n].ok && !Rr[n].data).map(n => `${n}: ${Rr[n].error?.message}`).join('\n');
   const out = [];
   let h = `<div class="kv">`;
+  // Vulkan splits a model across GTT and the VRAM carve-out, so neither bar alone shows what is resident.
+  if (gpu?.gtt && gpu?.vram) h += `<div><b>GPU memory in use (GTT + VRAM)</b>${fmtBytes(gpu.gtt.used + gpu.vram.used)} / ${fmtBytes(gpu.gtt.total)}${bar(gpu.gtt.used + gpu.vram.used, gpu.gtt.total)}</div>`;
   if (gpu?.gtt) h += `<div><b>GTT (GPU-accessible system RAM)${badge(Rr.gpu)}</b>${fmtBytes(gpu.gtt.used)} / ${fmtBytes(gpu.gtt.total)}${bar(gpu.gtt.used, gpu.gtt.total)}</div>`;
   if (gpu?.vram) h += `<div><b>VRAM (carve-out)</b>${fmtBytes(gpu.vram.used)} / ${fmtBytes(gpu.vram.total)}${bar(gpu.vram.used, gpu.vram.total)}</div>`;
   if (ram) {
@@ -513,10 +515,19 @@ function renderSystem() {
   if (bat?.present) h += `<div><b>battery</b>${bat.capacity_percent ?? '—'} % · ${esc(bat.status || '')}${bat.ac_online ? ' · AC' : ''}${bat.power_w ? ' · ' + bat.power_w.toFixed(1) + ' W' : ''}</div>`;
   h += `</div>`;
   out.push(h);
-  const rp = P('rocm_pids');
-  if (rp?.processes?.length) {
-    out.push(`<h2 style="margin-top:1rem">GPU-holding processes <span class="sub">rocm-smi --showpids${badge(Rr.rocm_pids)}</span></h2><div class="tablewrap"><table><tr><th>pid</th><th>process</th><th class="num">compute memory</th><th>gpu</th></tr>` +
-      rp.processes.slice().sort((a, b) => (b.vram_used || 0) - (a.vram_used || 0)).map(p => `<tr><td>${p.pid}</td><td>${esc(p.name)}</td><td class="num">${fmtBytes(p.vram_used)}</td><td>${esc(p.gpus ?? '')}</td></tr>`).join('') + '</table></div>');
+  // Per-process GPU memory from two sources, merged by pid: rocm-smi sees ROCm/HIP compute
+  // allocations only, DRM fdinfo sees Vulkan/OpenGL only. A pid in both shows the larger figure.
+  const rp = P('rocm_pids'), gh = P('gpu_holders');
+  const holders = new Map();
+  for (const p of gh?.processes || []) holders.set(p.pid, { pid: p.pid, name: p.comm, bytes: p.total_bytes || 0, gtt: p.gtt_bytes, vram: p.vram_bytes, src: 'drm' });
+  for (const p of rp?.processes || []) {
+    const cur = holders.get(p.pid);
+    if (!cur) holders.set(p.pid, { pid: p.pid, name: p.name, bytes: p.vram_used || 0, src: 'rocm' });
+    else if ((p.vram_used || 0) > cur.bytes) Object.assign(cur, { bytes: p.vram_used, src: 'rocm', gtt: undefined, vram: undefined });
+  }
+  if (holders.size) {
+    out.push(`<h2 style="margin-top:1rem">GPU-holding processes <span class="sub">DRM fdinfo + rocm-smi${badge(Rr.gpu_holders)}</span></h2><div class="tablewrap"><table><tr><th>pid</th><th>process</th><th class="num">GPU memory</th><th>split</th><th>source</th></tr>` +
+      [...holders.values()].sort((a, b) => b.bytes - a.bytes).slice(0, 12).map(p => `<tr><td>${p.pid}</td><td>${esc(p.name || '')}</td><td class="num">${fmtBytes(p.bytes)}</td><td class="muted">${p.gtt != null ? 'GTT ' + fmtBytes(p.gtt) + ' · VRAM ' + fmtBytes(p.vram) : ''}</td><td class="muted">${p.src === 'rocm' ? 'ROCm compute' : 'Vulkan / GL'}</td></tr>`).join('') + '</table></div>');
   }
   const dk = P('disk');
   if (dk?.filesystems?.length) {

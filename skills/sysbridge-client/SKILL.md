@@ -99,6 +99,7 @@ Because every app shares the bridge's origin:
 | `npu` | 5 min | `present, devices_dev[], xrt_version, npu_firmware, amdxdna_version, devices[{bdf,name}], xrt_ms` |
 | `rocm_pids` | 5 s | `processes[{pid, name, gpus, vram_used, sdma_used, cu_occupancy}], warnings[]` — **the accurate per-process GPU memory** |
 | `kfd_holders` | 5 s | `processes[{pid, comm, fdinfo_kib{gtt,vram,cpu}}], note` — who has `/dev/kfd` open; fdinfo undercounts ROCm, say so if you show it |
+| `gpu_holders` | 5 s | `processes[{pid, comm, clients, gtt_bytes, vram_bytes, cpu_bytes, total_bytes}], min_bytes, note` — per-process GPU memory from DRM fdinfo; **accurate for Vulkan/OpenGL** (a Vulkan llama-server), blind to ROCm — merge with `rocm_pids` by pid |
 | `processes` | 3 s | `rows[{pid, comm, pcpu, rss}]` top 50 by CPU |
 | `ports` | 5 s | `listeners[{proto, addr, port, process, pid}]` — process only for the bridge's own user |
 | `router_models` | 30 s | `url, models[{id, status, model_path, size_bytes, shards, mmproj_path, mmproj_size_bytes, ctx_size}]` — on-disk sizes of llama-server router presets, split GGUFs summed |

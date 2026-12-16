@@ -84,6 +84,7 @@ it, badge it.
 | `npu` | 5 min | `present, devices_dev[], xrt_version, npu_firmware, amdxdna_version, devices[{bdf,name}]` |
 | `rocm_pids` | 5 s | `processes[{pid, name, gpus, vram_used, sdma_used, cu_occupancy}], warnings[]` — the accurate per-process GPU memory |
 | `kfd_holders` | 5 s | `processes[{pid, comm, fdinfo_kib{gtt,vram,cpu}}], note` — fdinfo undercounts ROCm; label it |
+| `gpu_holders` | 5 s | `processes[{pid, comm, clients, gtt_bytes, vram_bytes, cpu_bytes, total_bytes}], min_bytes, note` — per-process GPU memory from DRM fdinfo; accurate for Vulkan/OpenGL (a Vulkan llama-server), blind to ROCm — merge with `rocm_pids` by pid |
 | `processes` | 3 s | `rows[{pid, comm, pcpu, rss}]`, top 50 by lifetime CPU average |
 | `top` | 1.5 s | `uptime_s, load[3], tasks{total,running,threads}, cpu{cores[], busy_percent, nproc}, mem{total,used,available,buffers,cached,shmem,swap_total,swap_used}, processes[{pid, ppid, user, state, threads, cpu, mem, rss, comm, cmd}]` — top 200 by **instantaneous** CPU (100 = one core) |
 | `ports` | 5 s | `listeners[{proto, addr, port, process, pid}]` |

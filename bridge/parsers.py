@@ -170,6 +170,32 @@ def parse_fdinfo_drm(text: str) -> dict:
     return out
 
 
+def aggregate_drm_clients(fdinfo_texts: list[str]) -> dict:
+    """Several /proc/PID/fdinfo/N texts of ONE process → bytes held per memory region.
+
+    A process can hold the same DRM client through several fds (dup, fork), and
+    each fd repeats the whole client's figures, so fds are de-duplicated by
+    ``drm-client-id`` and distinct clients are summed. ``drm-memory-*`` is what
+    amdgpu reports as resident; this is accurate for Vulkan and OpenGL clients
+    (measured against mem_info_*_used) but NOT for ROCm/HIP, whose allocations
+    go through /dev/kfd and barely appear here.
+    """
+    clients: dict[str, dict] = {}
+    for i, text in enumerate(fdinfo_texts):
+        if "drm-driver:" not in text:
+            continue
+        m = re.search(r"^drm-client-id:\s*(\S+)", text, re.M)
+        cid = m.group(1) if m else f"fd{i}"
+        d = parse_fdinfo_drm(text)
+        cur = clients.setdefault(cid, {})
+        for k in ("drm-memory-gtt", "drm-memory-vram", "drm-memory-cpu"):
+            cur[k] = max(cur.get(k, 0), d.get(k, 0))
+    gtt = sum(c.get("drm-memory-gtt", 0) for c in clients.values()) * 1024
+    vram = sum(c.get("drm-memory-vram", 0) for c in clients.values()) * 1024
+    cpu = sum(c.get("drm-memory-cpu", 0) for c in clients.values()) * 1024
+    return {"clients": len(clients), "gtt_bytes": gtt, "vram_bytes": vram, "cpu_bytes": cpu, "total_bytes": gtt + vram}
+
+
 def parse_pp_dpm(text: str) -> dict:
     """``pp_dpm_sclk`` → levels and the active one (marked with ``*``)."""
     levels, active = [], None
