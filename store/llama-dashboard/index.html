@@ -299,8 +299,10 @@ function renderServers() {
         ['model', esc(f.resident || '—')],
         ['activity', f.resident ? (f.busy ? `<span class="pill busy">generating</span>${f.queued ? ` · ${f.queued} queued` : ''}` : '<span class="pill idle">idle</span>') : '—']);
     } else if (sv.mode === 'router') {
-      const n = sv.models.length, loaded = sv.models.filter(m => m.status?.value === 'loaded').map(m => m.id);
-      rows.push(['presets', n ? `${n} (${loaded.length ? 'loaded: ' + esc(loaded.join(', ')) : 'none loaded'})` : '—']);
+      const n = sv.models.length;
+      const res = sv.models.filter(m => ['loaded', 'sleeping', 'loading'].includes(m.status?.value));
+      rows.push(['model', res.length ? res.map(m => `<b>${esc(m.id)}</b> <span class="pill ${esc(m.status.value)}">${m.status.value === 'loaded' ? 'resident' : esc(m.status.value)}</span>`).join(' ') : '<span class="muted">none resident</span>'],
+        ['presets', n || '—']);
     } else if (sv.models[0]) {
       const m = sv.models[0];
       rows.push(['model', esc(p.model_alias || m.id || '—')], ['ctx', fmtK(m.meta?.n_ctx)], ['size', fmtBytes(m.meta?.size)]);
