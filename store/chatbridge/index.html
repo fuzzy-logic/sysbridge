@@ -7,6 +7,8 @@
                                              accepted; waking a sleeping model restores that same
                                              model, so chatting never loads a new model or evicts
                                              another. No token needed.
+                                             A FastFlowLM NPU upstream offers only the model it
+                                             is serving; each model is tagged with its device.
   Conversations live in this origin's localStorage (chatbridge.convs).
 -->
 <meta charset="utf-8">
@@ -118,8 +120,9 @@ async function loadModels() {
       if (!sv.ok) continue;
       for (const m of sv.models || []) {
         const st = m.status?.value;
-        if (sv.mode === 'router' && st !== 'loaded' && st !== 'sleeping') continue;
-        models.push({ server: name, id: m.id, label: `${m.id} · ${name}${st === 'sleeping' ? ' · sleeping, wakes on send' : ''}`, ctx: m.meta?.n_ctx });
+        if ((sv.mode === 'router' || sv.mode === 'flm') && st !== 'loaded' && st !== 'sleeping') continue;
+        const where = sv.device ? `${sv.device} (${name})` : name;
+        models.push({ server: name, id: m.id, label: `${m.id} · ${where}${st === 'sleeping' ? ' · sleeping, wakes on send' : ''}`, ctx: m.meta?.n_ctx });
       }
     }
     const prev = $('model').value;

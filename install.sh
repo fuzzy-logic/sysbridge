@@ -27,6 +27,7 @@
 set -euo pipefail
 
 UNIT=sysbridge-http
+FLM_UNIT=flm-npu
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 USER_UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 SYSCTL_FILE=/etc/sysctl.d/80-sysbridge.conf
@@ -59,6 +60,10 @@ if [ "$UNINSTALL" = 1 ]; then
   [ -L "$USER_UNITS/$UNIT.service" ] && run rm -f "$USER_UNITS/$UNIT.service"
   [ -f "$USER_UNITS/$UNIT.service.d/local.conf" ] && run rm -f "$USER_UNITS/$UNIT.service.d/local.conf"
   [ -d "$USER_UNITS/$UNIT.service.d" ] && run rmdir "$USER_UNITS/$UNIT.service.d" 2>/dev/null || true
+  if [ -L "$USER_UNITS/$FLM_UNIT.service" ]; then
+    run systemctl --user disable --now "$FLM_UNIT" || true
+    run rm -f "$USER_UNITS/$FLM_UNIT.service"
+  fi
   run systemctl --user daemon-reload
   if [ "$PURGE" = 1 ] && [ -f "$SYSCTL_FILE" ]; then
     sudo_run sh -c "rm -f '$SYSCTL_FILE' && sysctl -w net.ipv4.ip_unprivileged_port_start=1024"
@@ -104,6 +109,16 @@ if [ -e "$USER_UNITS/$UNIT.service" ] && [ ! -L "$USER_UNITS/$UNIT.service" ]; t
   echo "  $USER_UNITS/$UNIT.service exists and is not a symlink — refusing to overwrite it" >&2; exit 1
 fi
 run ln -sfn "$REPO_DIR/systemd/$UNIT.service" "$USER_UNITS/$UNIT.service"
+# Optional NPU lane: only where FastFlowLM is installed. Linked, not enabled: the
+# dashboard's first NPU Load writes the model choice and enables it.
+if command -v flm >/dev/null 2>&1; then
+  if [ -e "$USER_UNITS/$FLM_UNIT.service" ] && [ ! -L "$USER_UNITS/$FLM_UNIT.service" ]; then
+    echo "  $USER_UNITS/$FLM_UNIT.service exists and is not a symlink — leaving it alone" >&2
+  else
+    say "     + $FLM_UNIT.service (FastFlowLM found; managed from the Llama Dashboard)"
+    run ln -sfn "$REPO_DIR/systemd/$FLM_UNIT.service" "$USER_UNITS/$FLM_UNIT.service"
+  fi
+fi
 
 # ----------------------------------------------------------------- 3. drop-in with this machine's paths
 DROPIN="$USER_UNITS/$UNIT.service.d/local.conf"
@@ -121,6 +136,9 @@ Environment=SYSBRIDGE_DIR=$DIR_VALUE
 Environment=SYSBRIDGE_PORT=$PORT
 # Environment=SYSBRIDGE_PYTHON=/usr/bin/python3
 # Environment=SYSBRIDGE_LLAMA_SERVERS=router=http://127.0.0.1:8080
+# With FastFlowLM on an AMD NPU, add it as a second upstream and label the hardware:
+# Environment=SYSBRIDGE_LLAMA_SERVERS=router=http://127.0.0.1:8080,npu=flm+http://127.0.0.1:52625
+# Environment="SYSBRIDGE_DEVICE_LABELS=router=GPU,npu=NPU · FLM"
 CONF
   fi
 fi

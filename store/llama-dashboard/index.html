@@ -13,7 +13,10 @@
     gpu ram cpu disk battery rocm_pids gpu_holders router_models (system panel)
 
   Load/Unload go through POST /v1/llama/<server>/load|unload with the shared
-  bridge token, behind a dialog that states what gets evicted.
+  bridge token, behind a dialog that states what gets evicted. The same call
+  drives a FastFlowLM NPU upstream (mode "flm"): Load writes the model choice
+  and restarts the bridge's flm-npu unit; the bridge refuses models that are
+  not installed and refuses while another FLM server owns the NPU.
 
   Start/Stop/Status/Journal on a server card come from the bridge's action
   allowlist (GET /v1/actions) by naming convention: <server>-start, -stop,
@@ -35,7 +38,7 @@
 <title>Llama Dashboard</title>
 <meta name="description" content="What the llama-server router is doing right now: resident model, who is generating, GPU memory per process. Talks only to the bridge.">
 <meta name="app-icon" content="🦙">
-<meta name="app-version" content="1.1">
+<meta name="app-version" content="1.2">
 <meta name="app-author" content="sysbridge">
 <style>
   :root {
@@ -77,7 +80,11 @@
   .pill.loading, .pill.downloading, .pill.warn, .pill.stale { background: var(--warn); }
   .pill.failed, .pill.bad { background: var(--bad); }
   .pill.sleeping { background: var(--info); }
-  .pill.idle, .pill.unloaded { background: var(--idle); }
+  .pill.idle, .pill.unloaded, .pill.stopped { background: var(--idle); }
+  .pill.running { background: var(--ok); }
+  .pill.starting { background: var(--warn); }
+  .pill.external { background: var(--info); }
+  .pill.dev { background: transparent; color: var(--fg, inherit); border: 1px solid var(--idle); font-weight: 500; margin-left: .35rem; }
   .muted { color: var(--muted); }
   .err { color: var(--bad); font-size: .85rem; margin: .3rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .err:empty { display: none; }
@@ -128,6 +135,13 @@
     <h2>Router models <span class="sub" id="modelsSub"></span></h2>
     <div class="err" id="modelsErr"></div>
     <div class="tablewrap"><table id="models"></table></div>
+  </section>
+
+  <section id="npuSec" class="wide" hidden>
+    <h2>NPU models <span class="sub" id="npuSub"></span></h2>
+    <div class="err" id="npuErr"></div>
+    <div id="npuState" class="muted" style="margin:.2rem 0 .5rem"></div>
+    <div class="tablewrap"><table id="npuModels"></table></div>
   </section>
 
   <section id="activitySec" class="wide">
@@ -252,7 +266,8 @@ const serviceAction = (server, kind) => (state.actions || {})[`${server}-${kind}
 // Render an argv the way you would type it, so what the dialog shows is what runs.
 const shq = a => /^[A-Za-z0-9_@%+=:,.\/-]+$/.test(a) ? a : "'" + String(a).replace(/'/g, "'\\''") + "'";
 const cmdline = argv => (argv || []).map(shq).join(' ');
-function renderAll() { renderServers(); renderModels(); renderActivity(); renderSystem(); stamp(); }
+function renderAll() { renderServers(); renderModels(); renderNpu(); renderActivity(); renderSystem(); stamp(); }
+const devBadge = sv => sv?.device ? `<span class="pill dev" title="the hardware this server runs on (SYSBRIDGE_DEVICE_LABELS)">${esc(sv.device)}</span>` : '';
 const badge = env => env?.stale ? ' <span class="pill stale" title="cached value; the bridge could not refresh it">stale</span>' : '';
 
 // ---------------------------------------------------------------- servers panel
@@ -264,7 +279,7 @@ function renderServers() {
   if (!list.length) { $('servers').innerHTML = state.all ? '<div class="muted">the bridge has no llama servers configured (SYSBRIDGE_LLAMA_SERVERS)</div>' : ''; serversSig = ''; return; }
   // Redraw only when something visible changed, so the expanded "last command" panel and button focus survive the 1 s poll.
   const sig = JSON.stringify([state.cmdBusy, Object.keys(state.actions || {}), env?.stale,
-    list.map(sv => [sv.name, sv.ok, sv.mode, sv.props?.build_info, sv.props?.total_slots, sv.props?.is_sleeping, sv.error,
+    list.map(sv => [sv.name, sv.ok, sv.mode, sv.device, JSON.stringify(sv.flm || null), sv.props?.build_info, sv.props?.total_slots, sv.props?.is_sleeping, sv.error,
       sv.models.map(m => [m.id, m.status?.value, m.meta?.n_ctx, m.meta?.size]), state.lastCmd[sv.name]?.ts])]);
   if (sig === serversSig) return;
   serversSig = sig;
@@ -273,11 +288,17 @@ function renderServers() {
     const pill = sv.ok ? '<span class="pill ok">healthy</span>' : '<span class="pill bad">down</span>';
     const rows = [
       ['url', esc(sv.url)],
-      ['mode', sv.mode === 'router' ? 'router (multi-model)' : sv.mode === 'single' ? 'single model' : '—'],
+      ['mode', sv.mode === 'router' ? 'router (multi-model)' : sv.mode === 'single' ? 'single model' : sv.mode === 'flm' ? 'FastFlowLM (one model per process)' : '—'],
       ['build', esc(p.build_info || '—')],
       ['slots', p.total_slots ?? '—'],
     ];
-    if (sv.mode === 'router') {
+    if (sv.mode === 'flm') {
+      const f = sv.flm || {};
+      rows.splice(2, 2);   // no build/slots on FLM
+      rows.push(['state', `<span class="pill ${esc(f.state || 'stopped')}">${esc(f.state || '—')}</span>`],
+        ['model', esc(f.resident || '—')],
+        ['activity', f.resident ? (f.busy ? `<span class="pill busy">generating</span>${f.queued ? ` · ${f.queued} queued` : ''}` : '<span class="pill idle">idle</span>') : '—']);
+    } else if (sv.mode === 'router') {
       const n = sv.models.length, loaded = sv.models.filter(m => m.status?.value === 'loaded').map(m => m.id);
       rows.push(['presets', n ? `${n} (${loaded.length ? 'loaded: ' + esc(loaded.join(', ')) : 'none loaded'})` : '—']);
     } else if (sv.models[0]) {
@@ -286,7 +307,7 @@ function renderServers() {
     }
     if (p.is_sleeping) rows.push(['state', '<span class="pill sleeping">sleeping</span>']);
     if (sv.error) rows.push(['error', `<span class="err">${esc(sv.error)}</span>`]);
-    return `<div class="card"><div class="name">${esc(sv.name)} ${pill}${badge(env)}</div><dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>${serviceControls(sv)}${lastCommand(sv.name)}</div>`;
+    return `<div class="card"><div class="name">${esc(sv.name)} ${pill}${devBadge(sv)}${badge(env)}</div><dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>${serviceControls(sv)}${lastCommand(sv.name)}</div>`;
   }).join('');
 }
 function serviceControls(sv) {
@@ -387,13 +408,76 @@ function renderModels() {
       (bi?.model_path ? `<div class="muted" style="font-size:.75rem;margin-top:.3rem">file: ${esc(bi.model_path)}${bi.shards > 1 ? ` (${bi.shards} shards, ${fmtBytes(bi.size_bytes)} total)` : ''}${bi.mmproj_path ? ' + mmproj ' + fmtBytes(bi.mmproj_size_bytes) : ''}</div>` : '') +
       `<pre>${esc(m.status?.preset || '(no preset)')}</pre>` +
       (m.status?.args?.length ? `<pre>${esc(m.status.args.join(' \\\n  '))}</pre>` : '') + `</details>`;
-    return `<tr><td><b>${esc(m.id)}</b>${details}</td><td><span class="pill ${esc(st)}">${esc(st)}</span></td>` +
+    return `<tr><td><b>${esc(m.id)}</b>${devBadge(rt)}${details}</td><td><span class="pill ${esc(st)}">${esc(st)}</span></td>` +
       `<td class="num">${size}</td><td class="num">${params}</td><td class="num">${ctx}</td><td>${esc(mods)}</td><td>${ctl}</td></tr>`;
   }).join('');
   $('models').innerHTML = head + rows;
 }
 $('models').addEventListener('toggle', e => { const d = e.target; if (d.tagName === 'DETAILS') { d.open ? openDetails.add(d.dataset.id) : openDetails.delete(d.dataset.id); } }, true);
 $('models').addEventListener('click', e => { const b = e.target.closest('button[data-act]'); if (b) confirmAction(b.dataset.act, b.dataset.id); });
+
+// ---------------------------------------------------------------- NPU (FastFlowLM) panel
+const npus = () => servers().filter(s => s.mode === 'flm');
+let npuSig = '';
+function renderNpu() {
+  const list = npus();
+  $('npuSec').hidden = !list.length;
+  if (!list.length) { npuSig = ''; return; }
+  const sv = list[0]; const f = sv.flm || {};
+  const blocked = f.state === 'external' || !f.unit_installed;
+  const disabled = state.npuBusy || blocked;
+  const sig = JSON.stringify([state.npuBusy, state.npuErr, sv.ok, f, sv.models.map(m => [m.id, m.status?.value])]);
+  if (sig === npuSig) return;
+  npuSig = sig;
+  $('npuSub').textContent = `${sv.name} · ${sv.device || 'NPU'} · ${sv.models.length} installed · via the bridge`;
+  $('npuErr').textContent = state.npuErr || f.list_error || '';
+  const parts = [`<span class="pill ${esc(f.state || 'stopped')}">${esc(f.state || '—')}</span>`];
+  if (f.resident) parts.push(`serving <b>${esc(f.resident)}</b> · ${f.busy ? `<span class="pill busy">generating</span>${f.queued ? ` ${f.queued} queued` : ''}` : '<span class="pill idle">idle</span>'}`);
+  if (f.state === 'starting') parts.push(`loading <b>${esc(f.configured_model || '')}</b> — 20–90 s`);
+  if (f.state === 'external') parts.push(`another FLM server owns the NPU (${f.external.map(x => `pid ${x.pid}: <code>${esc(x.cmd)}</code>`).join('; ')}). Controls are off until it exits; two would deadlock the NPU, and the bridge never stops what it did not start.`);
+  if (!f.unit_installed) parts.push(`<span class="err">${esc(f.unit || 'flm-npu.service')} is not installed — run ./install.sh</span>`);
+  if (f.state === 'stopped' && f.configured_model) parts.push(`<span class="muted">last loaded: ${esc(f.configured_model)}</span>`);
+  if (f.state === 'failed') parts.push(`<span class="err">the unit failed — journalctl --user -u ${esc(f.unit)}</span>`);
+  $('npuState').innerHTML = parts.join(' · ');
+  const head = `<tr><th>model</th><th>status</th><th>controls</th></tr>`;
+  const rows = sv.models.map(m => {
+    const st = m.status?.value || 'unloaded';
+    const ctl = st === 'loaded'
+      ? `<button data-npu="unload" data-id="${esc(m.id)}" ${disabled ? 'disabled' : ''}>Unload</button> <button data-npu="load" data-id="${esc(m.id)}" title="restart the NPU server with this model" ${disabled ? 'disabled' : ''}>Restart</button>`
+      : `<button data-npu="load" data-id="${esc(m.id)}" ${disabled ? 'disabled' : ''}>${f.resident ? 'Switch' : 'Load'}</button>`;
+    return `<tr><td><b>${esc(m.id)}</b>${devBadge(sv)}</td><td><span class="pill ${esc(st)}">${esc(st)}</span></td><td>${ctl}</td></tr>`;
+  }).join('');
+  $('npuModels').innerHTML = head + rows;
+}
+$('npuModels').addEventListener('click', e => { const b = e.target.closest('button[data-npu]'); if (b) confirmNpu(b.dataset.npu, b.dataset.id); });
+
+async function confirmNpu(act, id) {
+  const sv = npus()[0]; if (!sv) return; const f = sv.flm || {};
+  let title, body;
+  if (act === 'load') {
+    title = f.resident ? (f.resident === id ? `Restart ${id}?` : `Switch the NPU to ${id}?`) : `Load ${id} on the NPU?`;
+    body = `<div class="consequence">` + (f.resident && f.resident !== id ? `<b>${esc(f.resident)}</b> stops serving; any chat with it is cut off. ` : '') +
+      `FastFlowLM restarts on the NPU with <b>${esc(id)}</b>; loading takes 20–90 s and pins its weights in system RAM (not GPU memory). ` +
+      `It starts again at login with this model until you unload it.</div>`;
+  } else {
+    title = `Unload ${id} from the NPU?`;
+    body = `<div class="consequence">Stops the NPU server and frees the RAM ${esc(id)} pins. It will not start at login until you load a model again.</div>`;
+  }
+  if (!tokenNow()) body += `<div class="err">No bridge token in this page's storage. Paste it in Settings.</div>`;
+  const ok = await askConfirm({ title, body, yes: act === 'load' ? (f.resident && f.resident !== id ? 'Switch' : f.resident === id ? 'Restart' : 'Load') : 'Unload', danger: true });
+  if (!ok) return;
+  state.npuBusy = true; state.npuErr = ''; npuSig = ''; renderNpu();
+  try {
+    const r = await getJSON(`${trim(S.bridge)}/v1/llama/${encodeURIComponent(sv.name)}/${act}`, {
+      method: 'POST', timeout: 45000,
+      headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': tokenNow() },
+      body: JSON.stringify({ model: id, confirm: true }),
+    });
+    if (r?.ok !== true) throw new Error(r?.error || 'the bridge did not report success');
+  } catch (e) {
+    state.npuErr = `${act} ${id} failed — ${e.status === 401 ? 'wrong or missing token (Settings)' : errText(e)}`;
+  } finally { state.npuBusy = false; npuSig = ''; await poll(); }
+}
 
 // ---------------------------------------------------------------- confirm dialog
 function askConfirm({ title, body, yes, danger }) {

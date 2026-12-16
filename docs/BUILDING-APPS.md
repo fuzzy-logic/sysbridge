@@ -89,7 +89,7 @@ it, badge it.
 | `top` | 1.5 s | `uptime_s, load[3], tasks{total,running,threads}, cpu{cores[], busy_percent, nproc}, mem{total,used,available,buffers,cached,shmem,swap_total,swap_used}, processes[{pid, ppid, user, state, threads, cpu, mem, rss, comm, cmd}]` — top 200 by **instantaneous** CPU (100 = one core) |
 | `ports` | 5 s | `listeners[{proto, addr, port, process, pid}]` |
 | `router_models` | 30 s | `url, models[{id, status, model_path, size_bytes, shards, mmproj_path, mmproj_size_bytes, ctx_size}]` — on-disk sizes of llama-server presets, split GGUFs summed |
-| `llama` | 2 s | `servers{name: {name, url, ok, mode: router|single|unknown, health, props, models[], error}}` — the llama-servers in `SYSBRIDGE_LLAMA_SERVERS`; `models[]` is the server's own `/models` `data[]` (`status.value`, `meta` when loaded) |
+| `llama` | 2 s | `servers{name: {name, url, ok, mode: router|single|flm|unknown, device, health, props, models[], error, flm?}}`; `device` is the SYSBRIDGE_DEVICE_LABELS label; mode `flm` adds `flm{state: running|starting|stopped|failed|external, resident, busy, queued, configured_model, external[], unit, unit_installed}` and lists installed models only — the llama-servers in `SYSBRIDGE_LLAMA_SERVERS`; `models[]` is the server's own `/models` `data[]` (`status.value`, `meta` when loaded) |
 | `llama_slots` | 1 s | `servers{name: {ok, models{label: {slots[], error}}}}` — `slots[].is_processing` is "generating now" |
 
 Slow probes (`rocm_pids`, `npu`, `router_models`, `llama*`, `top`) refresh

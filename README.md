@@ -237,6 +237,18 @@ GET the bridge makes carries `autoload=false`. `python -m bridge --list` prints 
 descriptions; the exact `data` shapes are in
 [docs/BUILDING-APPS.md](docs/BUILDING-APPS.md).
 
+**NPU (FastFlowLM).** A `flm+` URL marks an AMD XDNA NPU server:
+`router=http://127.0.0.1:8080,npu=flm+http://127.0.0.1:52625`, with
+`SYSBRIDGE_DEVICE_LABELS="router=iGPU · Vulkan,npu=NPU · FLM"` naming the hardware
+(shown as a badge in the Llama Dashboard and ChatBridge). The bridge manages it through
+the `flm-npu` user unit, which `install.sh` links when `flm` is on PATH. A Load writes
+`~/.local/state/sysbridge/flm-npu.env` and restarts the unit; an Unload disables it. The
+bridge only loads models that `flm list` shows as installed (asking FLM for anything else
+wedges it). It refuses while any other `flm serve` owns the NPU, because two deadlock it,
+and it never kills that process. Chat is refused unless `/health` reports the model asked
+for, because FLM ignores the request's `model` field. `/v1/models` is FLM's whole
+catalogue, so the bridge never reads it.
+
 ## Actions
 
 Off by default. To enable:

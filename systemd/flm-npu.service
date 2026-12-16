@@ -1,0 +1,21 @@
+[Unit]
+Description=FastFlowLM NPU model server (managed by sysbridge)
+Documentation=https://github.com/fuzzy-logic/sysbridge
+# sysbridge writes the model choice here on Load; without it there is nothing to serve.
+ConditionPathExists=%S/sysbridge/flm-npu.env
+After=default.target
+
+[Service]
+Type=simple
+EnvironmentFile=%S/sysbridge/flm-npu.env
+# FLM_MODEL, FLM_CTX and FLM_PORT come from the env file. Only installed models are
+# ever written there: asking FLM for a missing model wedges the server.
+ExecStart=/bin/sh -c 'exec flm serve "$FLM_MODEL" --ctx-len "$FLM_CTX" --port "$FLM_PORT" --quiet'
+Restart=on-failure
+RestartSec=5
+# FLM pins model weights in locked memory (~2.4 GB to tens of GB).
+LimitMEMLOCK=infinity
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

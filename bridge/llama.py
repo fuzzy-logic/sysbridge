@@ -13,7 +13,10 @@ and one narrow write, wired in server.py:
 
 Upstreams come from SYSBRIDGE_LLAMA_SERVERS, "name=url,name=url"; default
 "router=http://127.0.0.1:8080". Names match
-^[a-z0-9_-]{1,32}$ and become URL segments.
+^[a-z0-9_-]{1,32}$ and become URL segments. A ``flm+`` URL
+("npu=flm+http://127.0.0.1:52625") marks a FastFlowLM NPU server, handled by
+flm.py. SYSBRIDGE_DEVICE_LABELS ("router=iGPU · Vulkan,npu=NPU · FLM") names
+the hardware each upstream runs on; it is shown as a badge next to its models.
 
 Footguns encoded here (verified against a llama.cpp router build, 2026-09-22):
 every router GET carries autoload=false because GET /props?model=<unloaded>
@@ -30,6 +33,7 @@ import urllib.parse
 import urllib.request
 from typing import Optional
 
+from . import flm
 from .registry import Registry
 
 NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
@@ -43,21 +47,45 @@ class LlamaError(ValueError):
         self.status = status
 
 
-def parse_servers(spec: Optional[str]) -> dict[str, str]:
+def parse_servers_kinds(spec: Optional[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """"name=url,…" → ({name: url}, {name: "llama"|"flm"}); a "flm+" prefix marks FastFlowLM."""
     out: dict[str, str] = {}
+    kinds: dict[str, str] = {}
     for part in (spec or DEFAULT_SERVERS).split(","):
         part = part.strip()
         if not part:
             continue
         name, _, url = part.partition("=")
         name, url = name.strip(), url.strip().rstrip("/")
+        kind = "llama"
+        if url.startswith("flm+"):
+            kind, url = "flm", url[4:]
         if not NAME_RE.match(name) or not url.startswith(("http://", "https://")):
-            raise ValueError(f"bad SYSBRIDGE_LLAMA_SERVERS entry {part!r}; want name=http://host:port")
+            raise ValueError(f"bad SYSBRIDGE_LLAMA_SERVERS entry {part!r}; want name=http://host:port or name=flm+http://host:port")
         out[name] = url
+        kinds[name] = kind
+    return out, kinds
+
+
+def parse_servers(spec: Optional[str]) -> dict[str, str]:
+    return parse_servers_kinds(spec)[0]
+
+
+def parse_labels(spec: Optional[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in (spec or "").split(","):
+        name, sep, label = part.partition("=")
+        if sep and NAME_RE.match(name.strip()) and label.strip():
+            out[name.strip()] = label.strip()[:40]
     return out
 
 
-SERVERS: dict[str, str] = parse_servers(os.environ.get("SYSBRIDGE_LLAMA_SERVERS"))
+SERVERS, KINDS = parse_servers_kinds(os.environ.get("SYSBRIDGE_LLAMA_SERVERS"))
+LABELS: dict[str, str] = parse_labels(os.environ.get("SYSBRIDGE_DEVICE_LABELS"))
+
+
+def device_label(name: str) -> str:
+    return LABELS.get(name) or ("NPU" if KINDS.get(name) == "flm" else "")
 
 
 def _get(url: str, params: Optional[dict] = None, timeout: float = TIMEOUT_S):
@@ -146,7 +174,12 @@ def loaded_ids(server: dict) -> list[str]:
 def register(reg: Registry) -> None:
     @reg.probe("llama", ttl_ms=2000, description="llama-server upstreams: health, mode, props, models (every router GET carries autoload=false)", async_refresh=True)
     def llama() -> dict:
-        return {"servers": {name: fetch_server(name, url) for name, url in SERVERS.items()}}
+        out = {}
+        for name, url in SERVERS.items():
+            sv = flm.fetch(name, url, _get, _err) if KINDS.get(name) == "flm" else fetch_server(name, url)
+            sv["device"] = device_label(name)
+            out[name] = sv
+        return {"servers": out}
 
     @reg.probe("llama_slots", ttl_ms=1000, description="llama-server /slots per loaded model: who is generating right now", async_refresh=True)
     def llama_slots() -> dict:
@@ -159,7 +192,9 @@ def register(reg: Registry) -> None:
             if not sv.get("ok"):
                 out["servers"][name] = entry
                 continue
-            if sv.get("mode") == "router":
+            if sv.get("mode") == "flm":
+                entry["models"] = flm.slots(sv)
+            elif sv.get("mode") == "router":
                 for mid in loaded_ids(sv):
                     try:
                         rows = _get(url + "/slots", {"model": mid, "autoload": "false"})
@@ -186,6 +221,11 @@ def load_unload(server: str, action: str, model: str) -> dict:
     if not isinstance(model, str) or not (1 <= len(model) <= 128):
         raise LlamaError("model must be a non-empty string")
     url = SERVERS[server]
+    if KINDS.get(server) == "flm":
+        try:
+            return flm.load_unload(server, url, action, model)
+        except flm.FlmError as e:
+            raise LlamaError(str(e), e.status)
     try:
         m = _get(url + "/models", {"autoload": "false"})
     except Exception as e:  # noqa: BLE001
@@ -247,6 +287,12 @@ def chat_open(server: str, payload: dict, timeout: float = 600.0):
     if server not in SERVERS:
         raise LlamaError(f"no llama server named {server!r}", 404)
     url = SERVERS[server]
+    if KINDS.get(server) == "flm":
+        try:
+            flm.check_chat(server, url, payload["model"], _get, _err)
+        except flm.FlmError as e:
+            raise LlamaError(str(e), e.status)
+        return _chat_upstream(server, url, payload, timeout)
     try:
         m = _get(url + "/models", {"autoload": "false"})
     except Exception as e:  # noqa: BLE001
@@ -260,6 +306,10 @@ def chat_open(server: str, payload: dict, timeout: float = 600.0):
         ids = {x.get("id") for x in data} | {(x.get("aliases") or [None])[0] for x in data}
         if data and payload["model"] not in ids:
             raise LlamaError(f"{server} serves {sorted(i for i in ids if i)}, not {payload['model']!r}", 409)
+    return _chat_upstream(server, url, payload, timeout)
+
+
+def _chat_upstream(server: str, url: str, payload: dict, timeout: float):
     req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(payload).encode("utf-8"), method="POST",
                                  headers={"Content-Type": "application/json", "Accept": "text/event-stream, application/json"})
     try:
